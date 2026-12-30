@@ -33,7 +33,7 @@ function calculateRsi(values: number[], period = 14): number {
     else losses -= change;
   }
 
-  if (losses === 0) return 100;
+  if (losses === 0) return gains > 0 ? 100 : 50;
 
   const rs = gains / losses;
   return 100 - 100 / (1 + rs);
@@ -56,70 +56,91 @@ export function signal(
   const closes = candles.map(c => c.c);
   const price = closes[closes.length - 1];
 
-  const ema8 = ema(closes.slice(-40), 8);
-  const ema21 = ema(closes.slice(-40), 21);
+  if (!Number.isFinite(price) || price <= 0) {
+    return {
+      bias: "flat",
+      strength: 0,
+      reason: "Invalid market price."
+    };
+  }
 
+  const recent = closes.slice(-40);
+  const ema8 = ema(recent, 8);
+  const ema21 = ema(recent, 21);
   const rsi = calculateRsi(closes, 14);
 
   const previousPrice = closes[closes.length - 4];
-  const momentum = price - previousPrice;
+  const momentum = (price - previousPrice) / previousPrice;
+  const trendGap = Math.abs(ema8 - ema21) / price;
 
   if (
-    !Number.isFinite(price) ||
-    price <= 0 ||
     !Number.isFinite(ema8) ||
-    !Number.isFinite(ema21)
+    !Number.isFinite(ema21) ||
+    !Number.isFinite(rsi) ||
+    !Number.isFinite(momentum)
   ) {
     return {
       bias: "flat",
       strength: 0,
-      reason: "Invalid market data."
+      reason: "Invalid indicator data."
     };
   }
 
-  // LONG: short-term trend is above long-term trend.
-  if (
+  const volatile = regime === "volatile";
+  const ranging = regime === "ranging";
+
+  const longRsiMax = volatile ? 72 : 76;
+  const shortRsiMin = volatile ? 28 : 24;
+
+  const longTrend =
     ema8 > ema21 &&
     price > ema8 &&
-    rsi >= 52 &&
-    rsi <= 72 &&
-    momentum > 0
-  ) {
-    const strength = Math.min(
-      0.85,
-      0.55 + Math.abs(ema8 - ema21) / price * 20
-    );
+    momentum > 0 &&
+    rsi >= (volatile ? 54 : ranging ? 50 : 48) &&
+    rsi <= longRsiMax;
 
+  const shortTrend =
+    ema8 < ema21 &&
+    price < ema8 &&
+    momentum < 0 &&
+    rsi <= (volatile ? 46 : ranging ? 50 : 52) &&
+    rsi >= shortRsiMin;
+
+  const strongEnough = !volatile || trendGap >= 0.0012;
+
+  const strength = Math.min(
+    0.90,
+    Math.max(
+      0.40,
+      0.45 + trendGap * 35 + Math.abs(momentum) * 8
+    )
+  );
+
+  if (longTrend && strongEnough) {
     return {
       bias: "long",
       strength,
-      reason: "EMA8 above EMA21, RSI " + rsi.toFixed(1) + ", upward momentum. Regime: " + regime + "."
+      reason:
+        `LONG: EMA8 above EMA21, RSI ${rsi.toFixed(1)}, ` +
+        `momentum ${(momentum * 100).toFixed(2)}%, regime ${regime}.`
     };
   }
 
-  // SHORT: short-term trend is below long-term trend.
-  if (
-    ema8 < ema21 &&
-    price < ema8 &&
-    rsi >= 28 &&
-    rsi <= 48 &&
-    momentum < 0
-  ) {
-    const strength = Math.min(
-      0.85,
-      0.55 + Math.abs(ema21 - ema8) / price * 20
-    );
-
+  if (shortTrend && strongEnough) {
     return {
       bias: "short",
       strength,
-      reason: "EMA8 below EMA21, RSI " + rsi.toFixed(1) + ", downward momentum. Regime: " + regime + "."
+      reason:
+        `SHORT: EMA8 below EMA21, RSI ${rsi.toFixed(1)}, ` +
+        `momentum ${(momentum * 100).toFixed(2)}%, regime ${regime}.`
     };
   }
 
   return {
     bias: "flat",
     strength: 0,
-    reason: "No confirmed trend. RSI " + rsi.toFixed(1) + ", regime " + regime + "."
+    reason:
+      `No confirmed direction. RSI ${rsi.toFixed(1)}, ` +
+      `regime ${regime}.`
   };
 }
