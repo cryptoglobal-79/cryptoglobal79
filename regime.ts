@@ -1,47 +1,64 @@
-/*
- * PIT STRATEGY · what kind of market is this?
- * The function classifies a market as trending, ranging or volatile.
- * It uses the last 20 candles to compute a simple 20‑period EMA.
- * If the current price is far above or below the EMA (more than 0.5 %) the market is
- * considered trending.  If the recent candles show a high price range (more than
- * 2 % of the current price) the market is considered volatile.  Otherwise it is
- * ranging.
- */
 import type { Snapshot } from "./racer.js";
 
 export type Regime = "trending" | "ranging" | "volatile" | "unknown";
 
-/**
- * Simple exponential moving average.
- * @param values array of numbers, newest last
- * @param period number of periods for the EMA
- */
 function ema(values: number[], period: number): number {
+  if (values.length < period) return 0;
+
   const k = 2 / (period + 1);
-  let ema = values[0];
+  let result = values[0];
+
   for (let i = 1; i < values.length; i++) {
-    ema = values[i] * k + ema * (1 - k);
+    result = values[i] * k + result * (1 - k);
   }
-  return ema;
+
+  return result;
+}
+
+function atr(candles: Snapshot["candles"], period = 20): number {
+  if (candles.length < period + 1) return 0;
+
+  const trs: number[] = [];
+
+  for (let i = candles.length - period; i < candles.length; i++) {
+    const current = candles[i];
+    const previous = candles[i - 1];
+
+    trs.push(
+      Math.max(
+        current.h - current.l,
+        Math.abs(current.h - previous.c),
+        Math.abs(current.l - previous.c)
+      )
+    );
+  }
+
+  return trs.reduce((sum, value) => sum + value, 0) / trs.length;
 }
 
 export function regimeOf(snap: Snapshot): Regime {
   const candles = snap.candles;
-  if (candles.length < 20) return "unknown";
+
+  if (candles.length < 30) return "unknown";
 
   const closes = candles.map(c => c.c);
-  const lastPrice = closes[closes.length - 1];
-  const ema20 = ema(closes.slice(-20), 20);
+  const price = closes[closes.length - 1];
 
-  // Trending if price is more than 0.5 % away from EMA
-  const diffPct = (lastPrice - ema20) / ema20;
-  if (Math.abs(diffPct) > 0.005) return "trending";
+  if (!Number.isFinite(price) || price <= 0) return "unknown";
 
-  // Volatile if recent high‑low range > 2 % of price
-  const highs = candles.slice(-20).map(c => c.h);
-  const lows = candles.slice(-20).map(c => c.l);
-  const rangePct = (Math.max(...highs) - Math.min(...lows)) / lastPrice;
-  if (rangePct > 0.02) return "volatile";
+  const atrValue = atr(candles);
+  if (!Number.isFinite(atrValue) || atrValue <= 0) return "unknown";
 
-  return "ranging";
+  const atrPct = atrValue / price;
+  const ema8 = ema(closes.slice(-40), 8);
+  const ema21 = ema(closes.slice(-40), 21);
+  const trendGap = Math.abs(ema8 - ema21) / price;
+
+  if (atrPct >= 0.015) return "volatile";
+
+  if (trendGap < 0.0012 && atrPct < 0.004) {
+    return "ranging";
+  }
+
+  return "trending";
 }
