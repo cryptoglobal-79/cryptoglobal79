@@ -1,58 +1,91 @@
-import type { Snapshot, Decision } from "./racer.js";
+import type { Snapshot } from "./racer.js";
 import type { Signal } from "./signal.js";
-import { atr } from "./regime.js";
 
 const EQUITY = Number(process.env.EQUITY ?? "10000");
-const BASE_TARGET = 0.20;
-const MAX_TARGET = 1.00;
-const RISK_BUDGET = 0.005;
-const STOP_ATR = 2.0;
-const REWARD_RISK = 1.8;
+
+// Risk budget per trade.
+const RISK_PER_TRADE = 0.005;
+
+// Exposure settings per market.
+const BASE_EXPOSURE = 0.20;
+const MAX_EXPOSURE = 1.00;
+
+const STOP_ATR_MULTIPLIER = 1.8;
+const REWARD_RISK = 2.0;
+
+function atr14(candles: Snapshot["candles"]): number {
+  if (candles.length < 15) return 0;
+
+  let sum = 0;
+
+  for (let i = candles.length - 14; i < candles.length; i++) {
+    const current = candles[i];
+    const previous = candles[i - 1];
+
+    const tr = Math.max(
+      current.h - current.l,
+      Math.abs(current.h - previous.c),
+      Math.abs(current.l - previous.c)
+    );
+
+    sum += tr;
+  }
+
+  return sum / 14;
+}
 
 export function sizeAndStops(
-  snapshot: Snapshot,
-  signal: Signal
-): Pick<Decision, "size" | "stop" | "take"> {
-  const bars = snapshot.candles;
-  const price = bars[bars.length - 1]?.c;
-  const volatility = atr(bars, 14);
+  snap: Snapshot,
+  sig: Signal
+): { size: number; stop: number | null; take: number | null } {
+  const candles = snap.candles;
+
+  if (candles.length < 15 || !Number.isFinite(EQUITY) || EQUITY <= 0) {
+    return { size: 0, stop: null, take: null };
+  }
+
+  const lastClose = candles[candles.length - 1].c;
+  const atr = atr14(candles);
 
   if (
-    bars.length < 15 ||
-    !Number.isFinite(EQUITY) ||
-    EQUITY <= 0 ||
-    !price ||
-    !Number.isFinite(volatility) ||
-    volatility <= 0
+    !Number.isFinite(lastClose) ||
+    lastClose <= 0 ||
+    !Number.isFinite(atr) ||
+    atr <= 0
   ) {
     return { size: 0, stop: null, take: null };
   }
 
-  const stopDistance = volatility * STOP_ATR;
-  const stopPct = stopDistance / price;
+  const stopDistance = atr * STOP_ATR_MULTIPLIER;
+  const stopPct = stopDistance / lastClose;
 
-  if (!Number.isFinite(stopPct) || stopPct <= 0 || stopPct > 0.06) {
+  // Skip unusually wide stops.
+  if (stopPct > 0.05) {
     return { size: 0, stop: null, take: null };
   }
 
-  // Theoretical risk-based exposure cap.
-  const riskCap = Math.min(MAX_TARGET, RISK_BUDGET / stopPct);
+  const direction = sig.bias === "long" ? 1 : -1;
+  const riskAmount = EQUITY * RISK_PER_TRADE;
 
-  const confidenceScale =
-    0.75 + Math.max(0, Math.min(1, signal.confidence)) * 0.5;
+  // Exposure implied by the chosen risk budget and stop distance.
+  const riskBasedSize = RISK_PER_TRADE / stopPct;
 
-  const requested = BASE_TARGET * confidenceScale;
+  // Confidence increases exposure gradually, without bypassing risk limits.
+  const confidence = Math.max(0, Math.min(1, sig.confidence));
+  const confidenceTarget =
+    BASE_EXPOSURE + confidence * (MAX_EXPOSURE - BASE_EXPOSURE);
 
   const size = Math.max(
     0,
-    Math.min(MAX_TARGET, requested, riskCap)
+    Math.min(MAX_EXPOSURE, riskBasedSize, confidenceTarget)
   );
 
-  const direction = signal.bias === "long" ? 1 : -1;
+  const stop = lastClose - direction * stopDistance;
+  const take = lastClose + direction * stopDistance * REWARD_RISK;
 
   return {
     size: Number(size.toFixed(4)),
-    stop: price - direction * stopDistance,
-    take: price + direction * stopDistance * REWARD_RISK,
+    stop,
+    take,
   };
 }
