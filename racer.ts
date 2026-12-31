@@ -27,72 +27,72 @@ export type Decision = {
   reason: string;
 };
 
-export function parseSnapshot(text: string): Snapshot {
-  const start = text.indexOf("{");
+export function parseSnapshot(input: string): Snapshot {
+  const start = input.indexOf("{");
 
-  const s = JSON.parse(
-    start >= 0 ? text.slice(start) : text
+  const parsed = JSON.parse(
+    start >= 0 ? input.slice(start) : input
   ) as Partial<Snapshot> & { closes?: number[] };
 
-  const candles =
-    s.candles ??
-    (s.closes ?? []).map((c, i) => ({
-      t: i,
-      o: c,
-      h: c,
-      l: c,
-      c,
-      v: 0
-    }));
+  const candles = parsed.candles ?? (parsed.closes ?? []).map(
+    (close, index) => ({
+      t: index,
+      o: close,
+      h: close,
+      l: close,
+      c: close,
+      v: 0,
+    })
+  );
 
   return {
-    asset: String(s.asset ?? "BTC"),
-    interval: String(s.interval ?? "5m"),
+    asset: String(parsed.asset ?? "BTC"),
+    interval: String(parsed.interval ?? "4h"),
     candles,
-    funding: s.funding,
-    openInterest: s.openInterest
+    funding: parsed.funding,
+    openInterest: parsed.openInterest,
   };
 }
 
-export async function decide(snap: Snapshot): Promise<Decision> {
-  if (snap.candles.length < 30) {
+export function decide(snapshot: Snapshot): Decision {
+  if (snapshot.candles.length < 55) {
     return {
       action: "flat",
       size: 0,
       stop: null,
       take: null,
-      reason: "Not enough candles to decide."
+      reason: "not enough closed candles",
     };
   }
 
-  const regime = regimeOf(snap);
-  const sig = signal(snap, regime);
+  const regime = regimeOf(snapshot);
+  const setup = signal(snapshot, regime);
 
-  if (sig.bias === "flat") {
+  if (setup.bias === "flat") {
     return {
       action: "flat",
       size: 0,
       stop: null,
       take: null,
-      reason: sig.reason
+      reason: setup.reason,
     };
   }
 
-  const risk = sizeAndStops(snap, sig, regime);
+  const sizing = sizeAndStops(snapshot, setup);
 
-  if (risk.size <= 0) {
+  if (sizing.size <= 0) {
     return {
       action: "flat",
       size: 0,
       stop: null,
       take: null,
-      reason: "Position size unavailable; staying flat."
+      reason: "risk filter rejected setup",
     };
   }
 
   return {
-    action: sig.bias,
-    ...risk,
-    reason: `${sig.reason} | strength=${sig.strength.toFixed(2)}`
+    action: setup.bias,
+    ...sizing,
+    reason: `${setup.reason}; regime=${regime}; confidence=${setup.confidence.toFixed(2)}`,
   };
 }
