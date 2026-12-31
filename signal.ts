@@ -3,144 +3,146 @@ import type { Regime } from "./regime.js";
 
 export type Signal = {
   bias: "long" | "short" | "flat";
-  strength: number;
+  confidence: number;
   reason: string;
 };
 
-function ema(values: number[], period: number): number {
-  if (values.length < period) return 0;
+function mean(values: number[]): number {
+  return values.reduce((sum, value) => sum + value, 0) / Math.max(1, values.length);
+}
 
-  const k = 2 / (period + 1);
-  let result = values[0];
+function ema(values: number[], period: number): number {
+  const alpha = 2 / (period + 1);
+  let result = values[0] ?? 0;
 
   for (let i = 1; i < values.length; i++) {
-    result = values[i] * k + result * (1 - k);
+    result = alpha * values[i] + (1 - alpha) * result;
   }
 
   return result;
 }
 
-function calculateRsi(values: number[], period = 14): number {
-  if (values.length <= period) return 50;
+function rsi(closes: number[], period = 14): number {
+  if (closes.length <= period) return 50;
 
   let gains = 0;
   let losses = 0;
 
-  for (let i = values.length - period; i < values.length; i++) {
-    const change = values[i] - values[i - 1];
+  for (let i = closes.length - period; i < closes.length; i++) {
+    const change = closes[i] - closes[i - 1];
 
     if (change > 0) gains += change;
     else losses -= change;
   }
 
-  if (losses === 0) return gains > 0 ? 100 : 50;
+  if (losses === 0) return gains === 0 ? 50 : 100;
 
-  const rs = gains / losses;
-  return 100 - 100 / (1 + rs);
+  const strength = (gains / period) / (losses / period);
+  return 100 - 100 / (1 + strength);
 }
 
-export function signal(
-  snap: Snapshot,
-  regime: Regime
-): Signal {
-  const candles = snap.candles;
+export function signal(snapshot: Snapshot, regime: Regime): Signal {
+  const bars = snapshot.candles;
 
-  if (candles.length < 30) {
+  if (bars.length < 55) {
     return {
       bias: "flat",
-      strength: 0,
-      reason: "Not enough candles."
+      confidence: 0,
+      reason: "need at least 55 closed 4H candles",
     };
   }
 
-  const closes = candles.map(c => c.c);
+  const closes = bars.map((bar) => bar.c);
   const price = closes[closes.length - 1];
 
-  if (!Number.isFinite(price) || price <= 0) {
+  const fast = ema(closes.slice(-35), 20);
+  const slow = ema(closes.slice(-55), 50);
+  const momentum = price / closes[closes.length - 4] - 1;
+  const strength = rsi(closes, 14);
+
+  const priorHigh = Math.max(...bars.slice(-21, -1).map((bar) => bar.h));
+  const priorLow = Math.min(...bars.slice(-21, -1).map((bar) => bar.l));
+
+  const funding = snapshot.funding ?? 0;
+
+  const fundingPenaltyLong = funding > 0.0008;
+  const fundingPenaltyShort = funding < -0.0008;
+
+  if (regime === "high-volatility" || regime === "unknown") {
     return {
       bias: "flat",
-      strength: 0,
-      reason: "Invalid market price."
+      confidence: 0,
+      reason: `stand aside: ${regime}`,
     };
   }
 
-  const recent = closes.slice(-40);
-  const ema8 = ema(recent, 8);
-  const ema21 = ema(recent, 21);
-  const rsi = calculateRsi(closes, 14);
+  if (regime === "trend-up") {
+    const aligned = price > fast && fast > slow && momentum > 0;
+    const breakout = price > priorHigh;
+    const pullbackRecovery = price > fast && strength >= 48 && strength <= 68;
 
-  const previousPrice = closes[closes.length - 4];
-  const momentum = (price - previousPrice) / previousPrice;
-  const trendGap = Math.abs(ema8 - ema21) / price;
+    if (aligned && (breakout || pullbackRecovery) && !fundingPenaltyLong) {
+      const confidence = Math.min(
+        0.95,
+        0.55 + Math.abs(momentum) * 8 + (breakout ? 0.12 : 0)
+      );
 
-  if (
-    !Number.isFinite(ema8) ||
-    !Number.isFinite(ema21) ||
-    !Number.isFinite(rsi) ||
-    !Number.isFinite(momentum)
-  ) {
-    return {
-      bias: "flat",
-      strength: 0,
-      reason: "Invalid indicator data."
-    };
+      return {
+        bias: "long",
+        confidence,
+        reason: breakout
+          ? "4H upside range break with bullish trend alignment"
+          : "4H bullish trend pullback recovery",
+      };
+    }
   }
 
-  const volatile = regime === "volatile";
-  const ranging = regime === "ranging";
+  if (regime === "trend-down") {
+    const aligned = price < fast && fast < slow && momentum < 0;
+    const breakdown = price < priorLow;
+    const pullbackRecovery = price < fast && strength >= 32 && strength <= 52;
 
-  const longRsiMax = volatile ? 72 : 76;
-  const shortRsiMin = volatile ? 28 : 24;
+    if (aligned && (breakdown || pullbackRecovery) && !fundingPenaltyShort) {
+      const confidence = Math.min(
+        0.95,
+        0.55 + Math.abs(momentum) * 8 + (breakdown ? 0.12 : 0)
+      );
 
-  const longTrend =
-    ema8 > ema21 &&
-    price > ema8 &&
-    momentum > 0 &&
-    rsi >= (volatile ? 54 : ranging ? 50 : 48) &&
-    rsi <= longRsiMax;
-
-  const shortTrend =
-    ema8 < ema21 &&
-    price < ema8 &&
-    momentum < 0 &&
-    rsi <= (volatile ? 46 : ranging ? 50 : 52) &&
-    rsi >= shortRsiMin;
-
-  const strongEnough = !volatile || trendGap >= 0.0012;
-
-  const strength = Math.min(
-    0.90,
-    Math.max(
-      0.40,
-      0.45 + trendGap * 35 + Math.abs(momentum) * 8
-    )
-  );
-
-  if (longTrend && strongEnough) {
-    return {
-      bias: "long",
-      strength,
-      reason:
-        `LONG: EMA8 above EMA21, RSI ${rsi.toFixed(1)}, ` +
-        `momentum ${(momentum * 100).toFixed(2)}%, regime ${regime}.`
-    };
+      return {
+        bias: "short",
+        confidence,
+        reason: breakdown
+          ? "4H downside range break with bearish trend alignment"
+          : "4H bearish trend pullback rejection",
+      };
+    }
   }
 
-  if (shortTrend && strongEnough) {
-    return {
-      bias: "short",
-      strength,
-      reason:
-        `SHORT: EMA8 below EMA21, RSI ${rsi.toFixed(1)}, ` +
-        `momentum ${(momentum * 100).toFixed(2)}%, regime ${regime}.`
-    };
+  if (regime === "range") {
+    const window = closes.slice(-20);
+    const center = mean(window);
+    const deviation = (price - center) / center;
+
+    if (deviation < -0.012 && strength < 38 && !fundingPenaltyLong) {
+      return {
+        bias: "long",
+        confidence: 0.58,
+        reason: "range-market downside stretch with RSI recovery zone",
+      };
+    }
+
+    if (deviation > 0.012 && strength > 62 && !fundingPenaltyShort) {
+      return {
+        bias: "short",
+        confidence: 0.58,
+        reason: "range-market upside stretch with RSI exhaustion zone",
+      };
+    }
   }
 
   return {
     bias: "flat",
-    strength: 0,
-    reason:
-      `No confirmed direction. RSI ${rsi.toFixed(1)}, ` +
-      `regime ${regime}.`
+    confidence: 0,
+    reason: `no confirmed setup (${regime}, RSI ${strength.toFixed(1)})`,
   };
 }
