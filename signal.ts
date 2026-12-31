@@ -7,22 +7,18 @@ export type Signal = {
   reason: string;
 };
 
-function mean(values: number[]): number {
-  return values.reduce((sum, value) => sum + value, 0) / Math.max(1, values.length);
-}
-
 function ema(values: number[], period: number): number {
-  const alpha = 2 / (period + 1);
+  const k = 2 / (period + 1);
   let result = values[0] ?? 0;
 
   for (let i = 1; i < values.length; i++) {
-    result = alpha * values[i] + (1 - alpha) * result;
+    result = values[i] * k + result * (1 - k);
   }
 
   return result;
 }
 
-function rsi(closes: number[], period = 14): number {
+function calculateRsi(closes: number[], period = 14): number {
   if (closes.length <= period) return 50;
 
   let gains = 0;
@@ -37,105 +33,89 @@ function rsi(closes: number[], period = 14): number {
 
   if (losses === 0) return gains === 0 ? 50 : 100;
 
-  const strength = (gains / period) / (losses / period);
-  return 100 - 100 / (1 + strength);
+  const rs = gains / Math.max(losses, 1e-12);
+  return 100 - 100 / (1 + rs);
 }
 
-export function signal(snapshot: Snapshot, regime: Regime): Signal {
-  const bars = snapshot.candles;
+export function signal(snap: Snapshot, regime: Regime): Signal {
+  const candles = snap.candles;
 
-  if (bars.length < 55) {
-    return {
-      bias: "flat",
-      confidence: 0,
-      reason: "need at least 55 closed 4H candles",
-    };
+  if (candles.length < 50) {
+    return { bias: "flat", confidence: 0, reason: "insufficient 4H history" };
   }
 
-  const closes = bars.map((bar) => bar.c);
+  const closes = candles.map(c => c.c);
   const price = closes[closes.length - 1];
 
-  const fast = ema(closes.slice(-35), 20);
-  const slow = ema(closes.slice(-55), 50);
+  const ema20 = ema(closes.slice(-30), 20);
+  const ema50 = ema(closes.slice(-50), 50);
+  const rsi = calculateRsi(closes, 14);
+
   const momentum = price / closes[closes.length - 4] - 1;
-  const strength = rsi(closes, 14);
+  const funding = snap.funding ?? 0;
 
-  const priorHigh = Math.max(...bars.slice(-21, -1).map((bar) => bar.h));
-  const priorLow = Math.min(...bars.slice(-21, -1).map((bar) => bar.l));
+  // Funding is a crowding filter, not a standalone entry signal.
+  const crowdedLong = funding > 0.0005;
+  const crowdedShort = funding < -0.0005;
 
-  const funding = snapshot.funding ?? 0;
-
-  const fundingPenaltyLong = funding > 0.0008;
-  const fundingPenaltyShort = funding < -0.0008;
-
-  if (regime === "high-volatility" || regime === "unknown") {
+  if (regime === "unknown" || regime === "volatile") {
     return {
       bias: "flat",
       confidence: 0,
-      reason: `stand aside: ${regime}`,
+      reason: `market filter: ${regime}`,
     };
   }
 
-  if (regime === "trend-up") {
-    const aligned = price > fast && fast > slow && momentum > 0;
-    const breakout = price > priorHigh;
-    const pullbackRecovery = price > fast && strength >= 48 && strength <= 68;
+  if (regime === "trending") {
+    const bullish =
+      price > ema20 &&
+      ema20 > ema50 &&
+      momentum > 0 &&
+      rsi >= 48 &&
+      rsi <= 68;
 
-    if (aligned && (breakout || pullbackRecovery) && !fundingPenaltyLong) {
-      const confidence = Math.min(
-        0.95,
-        0.55 + Math.abs(momentum) * 8 + (breakout ? 0.12 : 0)
-      );
+    const bearish =
+      price < ema20 &&
+      ema20 < ema50 &&
+      momentum < 0 &&
+      rsi >= 32 &&
+      rsi <= 52;
 
+    if (bullish && !crowdedLong) {
       return {
         bias: "long",
-        confidence,
-        reason: breakout
-          ? "4H upside range break with bullish trend alignment"
-          : "4H bullish trend pullback recovery",
+        confidence: Math.min(0.95, 0.60 + Math.abs(momentum) * 8),
+        reason: "4H bullish trend, positive momentum and RSI confirmation",
+      };
+    }
+
+    if (bearish && !crowdedShort) {
+      return {
+        bias: "short",
+        confidence: Math.min(0.95, 0.60 + Math.abs(momentum) * 8),
+        reason: "4H bearish trend, negative momentum and RSI confirmation",
       };
     }
   }
 
-  if (regime === "trend-down") {
-    const aligned = price < fast && fast < slow && momentum < 0;
-    const breakdown = price < priorLow;
-    const pullbackRecovery = price < fast && strength >= 32 && strength <= 52;
+  if (regime === "ranging") {
+    const recent = closes.slice(-20);
+    const average = recent.reduce((sum, value) => sum + value, 0) / recent.length;
+    const deviation = (price - average) / average;
 
-    if (aligned && (breakdown || pullbackRecovery) && !fundingPenaltyShort) {
-      const confidence = Math.min(
-        0.95,
-        0.55 + Math.abs(momentum) * 8 + (breakdown ? 0.12 : 0)
-      );
-
-      return {
-        bias: "short",
-        confidence,
-        reason: breakdown
-          ? "4H downside range break with bearish trend alignment"
-          : "4H bearish trend pullback rejection",
-      };
-    }
-  }
-
-  if (regime === "range") {
-    const window = closes.slice(-20);
-    const center = mean(window);
-    const deviation = (price - center) / center;
-
-    if (deviation < -0.012 && strength < 38 && !fundingPenaltyLong) {
+    if (deviation < -0.012 && rsi < 35 && !crowdedLong) {
       return {
         bias: "long",
         confidence: 0.58,
-        reason: "range-market downside stretch with RSI recovery zone",
+        reason: "range low with oversold RSI",
       };
     }
 
-    if (deviation > 0.012 && strength > 62 && !fundingPenaltyShort) {
+    if (deviation > 0.012 && rsi > 65 && !crowdedShort) {
       return {
         bias: "short",
         confidence: 0.58,
-        reason: "range-market upside stretch with RSI exhaustion zone",
+        reason: "range high with overbought RSI",
       };
     }
   }
@@ -143,6 +123,6 @@ export function signal(snapshot: Snapshot, regime: Regime): Signal {
   return {
     bias: "flat",
     confidence: 0,
-    reason: `no confirmed setup (${regime}, RSI ${strength.toFixed(1)})`,
+    reason: `no confirmed setup; RSI=${rsi.toFixed(1)}`,
   };
 }
