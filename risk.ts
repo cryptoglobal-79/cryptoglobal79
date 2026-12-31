@@ -1,78 +1,58 @@
-import type { Snapshot } from "./racer.js";
+import type { Snapshot, Decision } from "./racer.js";
 import type { Signal } from "./signal.js";
-import type { Regime } from "./regime.js";
+import { atr } from "./regime.js";
 
-function atr(
-  candles: Snapshot["candles"],
-  period = 20
-): number {
-  if (candles.length < period + 1) return 0;
-
-  let sum = 0;
-
-  for (let i = candles.length - period; i < candles.length; i++) {
-    const current = candles[i];
-    const previous = candles[i - 1];
-
-    const tr = Math.max(
-      current.h - current.l,
-      Math.abs(current.h - previous.c),
-      Math.abs(current.l - previous.c)
-    );
-
-    sum += tr;
-  }
-
-  return sum / period;
-}
+const EQUITY = Number(process.env.EQUITY ?? "10000");
+const BASE_TARGET = 0.20;
+const MAX_TARGET = 1.00;
+const RISK_BUDGET = 0.005;
+const STOP_ATR = 2.0;
+const REWARD_RISK = 1.8;
 
 export function sizeAndStops(
-  snap: Snapshot,
-  sig: Signal,
-  regime: Regime
-): { size: number; stop: number; take: number } {
-  const candles = snap.candles;
-
-  if (candles.length < 21) {
-    return { size: 0, stop: 0, take: 0 };
-  }
-
-  const lastClose = candles[candles.length - 1].c;
-  const atrValue = atr(candles);
+  snapshot: Snapshot,
+  signal: Signal
+): Pick<Decision, "size" | "stop" | "take"> {
+  const bars = snapshot.candles;
+  const price = bars[bars.length - 1]?.c;
+  const volatility = atr(bars, 14);
 
   if (
-    !Number.isFinite(lastClose) ||
-    lastClose <= 0 ||
-    !Number.isFinite(atrValue) ||
-    atrValue <= 0
+    bars.length < 15 ||
+    !Number.isFinite(EQUITY) ||
+    EQUITY <= 0 ||
+    !price ||
+    !Number.isFinite(volatility) ||
+    volatility <= 0
   ) {
-    return { size: 0, stop: lastClose, take: lastClose };
+    return { size: 0, stop: null, take: null };
   }
 
-  const baseSize = 0.18 + sig.strength * 0.35;
+  const stopDistance = volatility * STOP_ATR;
+  const stopPct = stopDistance / price;
 
-  let volatilityFactor = 1;
+  if (!Number.isFinite(stopPct) || stopPct <= 0 || stopPct > 0.06) {
+    return { size: 0, stop: null, take: null };
+  }
 
-  if (regime === "volatile") volatilityFactor = 0.55;
-  else if (regime === "ranging") volatilityFactor = 0.80;
-  else if (regime === "unknown") volatilityFactor = 0.65;
+  // Theoretical risk-based exposure cap.
+  const riskCap = Math.min(MAX_TARGET, RISK_BUDGET / stopPct);
 
-  const atrPct = atrValue / lastClose;
+  const confidenceScale =
+    0.75 + Math.max(0, Math.min(1, signal.confidence)) * 0.5;
 
-  if (atrPct >= 0.02) volatilityFactor *= 0.75;
+  const requested = BASE_TARGET * confidenceScale;
 
   const size = Math.max(
     0,
-    Math.min(0.60, baseSize * volatilityFactor)
+    Math.min(MAX_TARGET, requested, riskCap)
   );
 
-  const direction = sig.bias === "long" ? 1 : -1;
+  const direction = signal.bias === "long" ? 1 : -1;
 
-  const stopDistance = atrValue * 1.5;
-  const takeDistance = atrValue * 2;
-
-  const stop = lastClose - direction * stopDistance;
-  const take = lastClose + direction * takeDistance;
-
-  return { size, stop, take };
+  return {
+    size: Number(size.toFixed(4)),
+    stop: price - direction * stopDistance,
+    take: price + direction * stopDistance * REWARD_RISK,
+  };
 }
