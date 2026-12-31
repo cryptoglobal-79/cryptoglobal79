@@ -1,161 +1,85 @@
-
-/*
- * AERODYNAMICS · market data for practice and backtests.
- * Candles, funding rates and open interest come from Hyperliquid's public API (no key needed).
- */
 import type { Candle, Snapshot } from "./racer.js";
 
-/**
- * Fetch 5-minute candles (or any interval) for the given asset.
- */
-export async function candles(
-  asset: string,
-  interval = "5m",
-  days = 30
-): Promise<Candle[]> {
+const API = "https://api.hyperliquid.xyz/info";
+const FOUR_HOURS_MS = 4 * 60 * 60 * 1000;
+
+async function postInfo<T>(body: unknown): Promise<T> {
+  const response = await fetch(API, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(`Hyperliquid API ${response.status}`);
+  return await response.json() as T;
+}
+
+export async function candles(asset: string, interval = "4h", days = 60): Promise<Candle[]> {
   const endTime = Date.now();
-  const startTime = endTime - days * 864e5;
-
-  const r = await fetch("https://api.hyperliquid.xyz/info", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      type: "candleSnapshot",
-      req: { coin: asset, interval, startTime, endTime },
-    }),
+  const raw = await postInfo<Array<{ t: number; o: string; h: string; l: string; c: string; v: string }>>({
+    type: "candleSnapshot",
+    req: { coin: asset, interval, startTime: endTime - days * 86_400_000, endTime },
   });
 
-  if (!r.ok) {
-    throw new Error(`market data answered ${r.status}`);
-  }
+  if (!Array.isArray(raw)) throw new Error(`Invalid candle response for ${asset}`);
 
-  const rows = (await r.json()) as {
-    t: number;
-    o: string;
-    h: string;
-    l: string;
-    c: string;
-    v: string;
-  }[];
-
-  return rows.map(x => ({
-    t: x.t,
-    o: +x.o,
-    h: +x.h,
-    l: +x.l,
-    c: +x.c,
-    v: +x.v,
+  const parsed = raw.map((row) => ({
+    t: Number(row.t),
+    o: Number(row.o),
+    h: Number(row.h),
+    l: Number(row.l),
+    c: Number(row.c),
+    v: Number(row.v),
   }));
+
+  // Exclude the still-forming 4H candle.
+  const intervalMs = interval === "4h" ? FOUR_HOURS_MS : 0;
+  const closed = intervalMs
+    ? parsed.filter((bar) => bar.t + intervalMs <= Date.now())
+    : parsed;
+
+  return closed.filter((bar) =>
+    [bar.t, bar.o, bar.h, bar.l, bar.c, bar.v].every(Number.isFinite) &&
+    bar.c > 0 && bar.h >= bar.l
+  ).slice(-100);
 }
 
-/**
- * Fetch the latest funding rate for the asset.
- */
 export async function fundingRate(asset: string): Promise<number> {
-  const r = await fetch("https://api.hyperliquid.xyz/info", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      type: "fundingHistory",
-      coin: asset,
-      startTime: Date.now() - 24 * 3600e3,
-    }),
+  const rows = await postInfo<Array<{ fundingRate: string }>>({
+    type: "fundingHistory",
+    coin: asset,
+    startTime: Date.now() - 24 * 60 * 60 * 1000,
   });
 
-  if (!r.ok) {
-    throw new Error(`funding data answered ${r.status}`);
-  }
+  if (!Array.isArray(rows) || rows.length === 0) return 0;
 
-  const rows = (await r.json()) as { fundingRate: string }[];
-
-  if (!Array.isArray(rows) || rows.length === 0) {
-    throw new Error("no funding data returned");
-  }
-
-  return Number(rows[rows.length - 1].fundingRate);
+  const value = Number(rows[rows.length - 1].fundingRate);
+  return Number.isFinite(value) ? value : 0;
 }
 
-/**
- * Fetch current open interest for the asset.
- * Hyperliquid returns [meta, assetCtxs].
- * The market list is inside meta.universe.
- */
 export async function openInterest(asset: string): Promise<number> {
-  const r = await fetch("https://api.hyperliquid.xyz/info", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      type: "metaAndAssetCtxs",
-    }),
-  });
+  const payload = await postInfo<[
+    { universe?: Array<{ name?: string }> },
+    Array<{ openInterest?: string }>
+  ]>({ type: "metaAndAssetCtxs" });
 
-  if (!r.ok) {
-    throw new Error(`meta data answered ${r.status}`);
-  }
+  const universe = payload?.[0]?.universe;
+  const contexts = payload?.[1];
 
-  const payload: unknown = await r.json();
+  if (!Array.isArray(universe) || !Array.isArray(contexts)) return 0;
 
-  if (!Array.isArray(payload) || payload.length < 2) {
-    throw new Error("invalid metaAndAssetCtxs response");
-  }
+  const index = universe.findIndex((item) => item.name === asset);
+  if (index < 0) return 0;
 
-  const meta = payload[0] as {
-    universe?: unknown;
-  } | null;
-
-  const assets = payload[1] as unknown;
-
-  if (
-    !meta ||
-    !Array.isArray(meta.universe) ||
-    !Array.isArray(assets)
-  ) {
-    throw new Error("invalid Hyperliquid universe or asset contexts");
-  }
-
-  const universe = meta.universe as { name?: string }[];
-  const contexts = assets as { openInterest?: string }[];
-
-  const idx = universe.findIndex(u => u.name === asset);
-
-  if (idx < 0) {
-    throw new Error(`asset ${asset} not found in universe`);
-  }
-
-  if (!contexts[idx]) {
-    throw new Error(`asset context missing for ${asset}`);
-  }
-
-  const oi = Number(contexts[idx].openInterest);
-
-  if (!Number.isFinite(oi)) {
-    throw new Error(`invalid open interest for ${asset}`);
-  }
-
-  return oi;
+  const value = Number(contexts[index]?.openInterest ?? 0);
+  return Number.isFinite(value) ? value : 0;
 }
 
-/**
- * Build a full snapshot that includes candles, funding rate and open interest.
- */
-export async function snapshot(
-  asset: string,
-  interval = "5m"
-): Promise<Snapshot> {
-  const [c, f, oi] = await Promise.all([
-    candles(asset, interval, 30),
+export async function snapshot(asset: string, interval = "4h"): Promise<Snapshot> {
+  const [bars, funding, oi] = await Promise.all([
+    candles(asset, interval),
     fundingRate(asset),
     openInterest(asset),
   ]);
 
-  // Keep only the most recent 60 candles for speed.
-  const recent = c.slice(-60);
-
-  return {
-    asset,
-    interval,
-    candles: recent,
-    funding: f,
-    openInterest: oi,
-  };
+  return { asset, interval, candles: bars, funding, openInterest: oi };
 }
