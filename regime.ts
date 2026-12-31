@@ -1,64 +1,58 @@
 import type { Snapshot } from "./racer.js";
 
-export type Regime = "trending" | "ranging" | "volatile" | "unknown";
+export type Regime = "trend-up" | "trend-down" | "range" | "high-volatility" | "unknown";
 
 function ema(values: number[], period: number): number {
-  if (values.length < period) return 0;
+  if (values.length === 0) return 0;
 
-  const k = 2 / (period + 1);
-  let result = values[0];
+  const alpha = 2 / (period + 1);
+  let value = values[0];
 
   for (let i = 1; i < values.length; i++) {
-    result = values[i] * k + result * (1 - k);
+    value = alpha * values[i] + (1 - alpha) * value;
   }
 
-  return result;
+  return value;
 }
 
-function atr(candles: Snapshot["candles"], period = 20): number {
+export function atr(candles: Snapshot["candles"], period = 14): number {
   if (candles.length < period + 1) return 0;
 
-  const trs: number[] = [];
+  let total = 0;
 
   for (let i = candles.length - period; i < candles.length; i++) {
     const current = candles[i];
-    const previous = candles[i - 1];
+    const previousClose = candles[i - 1].c;
 
-    trs.push(
-      Math.max(
-        current.h - current.l,
-        Math.abs(current.h - previous.c),
-        Math.abs(current.l - previous.c)
-      )
+    total += Math.max(
+      current.h - current.l,
+      Math.abs(current.h - previousClose),
+      Math.abs(current.l - previousClose)
     );
   }
 
-  return trs.reduce((sum, value) => sum + value, 0) / trs.length;
+  return total / period;
 }
 
-export function regimeOf(snap: Snapshot): Regime {
-  const candles = snap.candles;
+export function regimeOf(snapshot: Snapshot): Regime {
+  const bars = snapshot.candles;
 
-  if (candles.length < 30) return "unknown";
+  if (bars.length < 55) return "unknown";
 
-  const closes = candles.map(c => c.c);
+  const closes = bars.map((bar) => bar.c);
   const price = closes[closes.length - 1];
 
-  if (!Number.isFinite(price) || price <= 0) return "unknown";
+  const fast = ema(closes.slice(-35), 20);
+  const slow = ema(closes.slice(-55), 50);
+  const volatility = atr(bars, 14) / price;
 
-  const atrValue = atr(candles);
-  if (!Number.isFinite(atrValue) || atrValue <= 0) return "unknown";
+  if (!Number.isFinite(volatility) || price <= 0) return "unknown";
+  if (volatility > 0.035) return "high-volatility";
 
-  const atrPct = atrValue / price;
-  const ema8 = ema(closes.slice(-40), 8);
-  const ema21 = ema(closes.slice(-40), 21);
-  const trendGap = Math.abs(ema8 - ema21) / price;
+  const separation = (fast - slow) / price;
 
-  if (atrPct >= 0.015) return "volatile";
+  if (separation > 0.0025 && price > fast) return "trend-up";
+  if (separation < -0.0025 && price < fast) return "trend-down";
 
-  if (trendGap < 0.0012 && atrPct < 0.004) {
-    return "ranging";
-  }
-
-  return "trending";
+  return "range";
 }
