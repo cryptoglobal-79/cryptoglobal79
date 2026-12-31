@@ -1,58 +1,47 @@
+/*
+ * PIT STRATEGY · classifies the current market environment.
+ */
 import type { Snapshot } from "./racer.js";
 
-export type Regime = "trend-up" | "trend-down" | "range" | "high-volatility" | "unknown";
+export type Regime = "trending" | "ranging" | "volatile" | "unknown";
 
 function ema(values: number[], period: number): number {
-  if (values.length === 0) return 0;
-
-  const alpha = 2 / (period + 1);
-  let value = values[0];
+  const k = 2 / (period + 1);
+  let result = values[0] ?? 0;
 
   for (let i = 1; i < values.length; i++) {
-    value = alpha * values[i] + (1 - alpha) * value;
+    result = values[i] * k + result * (1 - k);
   }
 
-  return value;
+  return result;
 }
 
-export function atr(candles: Snapshot["candles"], period = 14): number {
-  if (candles.length < period + 1) return 0;
+export function regimeOf(snap: Snapshot): Regime {
+  const candles = snap.candles;
+  if (candles.length < 50) return "unknown";
 
-  let total = 0;
+  const closes = candles.map(c => c.c);
+  const lastPrice = closes[closes.length - 1];
 
-  for (let i = candles.length - period; i < candles.length; i++) {
-    const current = candles[i];
-    const previousClose = candles[i - 1].c;
+  if (!Number.isFinite(lastPrice) || lastPrice <= 0) return "unknown";
 
-    total += Math.max(
-      current.h - current.l,
-      Math.abs(current.h - previousClose),
-      Math.abs(current.l - previousClose)
-    );
-  }
+  const ema20 = ema(closes.slice(-30), 20);
+  const ema50 = ema(closes.slice(-50), 50);
 
-  return total / period;
-}
+  const highs = candles.slice(-20).map(c => c.h);
+  const lows = candles.slice(-20).map(c => c.l);
 
-export function regimeOf(snapshot: Snapshot): Regime {
-  const bars = snapshot.candles;
+  const rangePct =
+    (Math.max(...highs) - Math.min(...lows)) / lastPrice;
 
-  if (bars.length < 55) return "unknown";
+  // Avoid taking fresh signals during unusually wide 4H movement.
+  if (rangePct > 0.045) return "volatile";
 
-  const closes = bars.map((bar) => bar.c);
-  const price = closes[closes.length - 1];
+  const diffPct = (lastPrice - ema20) / ema20;
+  const trendGap = (ema20 - ema50) / lastPrice;
 
-  const fast = ema(closes.slice(-35), 20);
-  const slow = ema(closes.slice(-55), 50);
-  const volatility = atr(bars, 14) / price;
+  if (diffPct > 0.004 && trendGap > 0.0015) return "trending";
+  if (diffPct < -0.004 && trendGap < -0.0015) return "trending";
 
-  if (!Number.isFinite(volatility) || price <= 0) return "unknown";
-  if (volatility > 0.035) return "high-volatility";
-
-  const separation = (fast - slow) / price;
-
-  if (separation > 0.0025 && price > fast) return "trend-up";
-  if (separation < -0.0025 && price < fast) return "trend-down";
-
-  return "range";
+  return "ranging";
 }
