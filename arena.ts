@@ -10,7 +10,7 @@ const ARENA =
 const MARKETS = ["BTC", "ETH", "SOL"];
 const EVERY_MINUTES = 15;
 
-// Nick phụ: Racer private key is stored as AGENT_KEY
+// User Racer private key is stored as AGENT_KEY
 const key = process.env.RACER_KEY || process.env.AGENT_KEY;
 
 if (!key) {
