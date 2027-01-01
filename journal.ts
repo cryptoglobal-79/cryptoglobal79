@@ -7,7 +7,7 @@
  * snapshot, and append that estimate as an "outcome" field.
  */
 
-import { appendFile, readFile } from "node:fs/promises";
+import { appendFile, readFile, writeFile } from "node:fs/promises";
 import type { Decision, Snapshot } from "./racer.js";
 
 const JOURNAL = "journal.jsonl";
@@ -31,13 +31,16 @@ export async function recordDecision(snap: Snapshot, d: Decision): Promise<void>
  * Call this at the start of a round to attach an outcome to the previous
  * decision.  It reads the last line, calculates a simple PnL estimate based on
  * the price change between the decision time and the current snapshot, and
- * appends the outcome to the file.
+ * rewrites the file with the updated line.
  */
 export async function recordOutcome(snap: Snapshot): Promise<void> {
-  const data = await readFile(JOURNAL, "utf8");
-  const lines = data.trim().split("\n");
+  // Load existing journal lines
+  const data = await readFile(JOURNAL, "utf8").catch(() => "");
+  const lines = data.trim().length ? data.trim().split("\n") : [];
   if (lines.length === 0) return; // nothing to update
-  const last = JSON.parse(lines[lines.length - 1]);
+
+  const lastLine = lines[lines.length - 1];
+  const last = JSON.parse(lastLine);
   if (last.outcome !== undefined) return; // already recorded
 
   const currentPrice = snap.candles[snap.candles.length - 1]?.c;
@@ -47,9 +50,9 @@ export async function recordOutcome(snap: Snapshot): Promise<void> {
   const pnl = direction * (currentPrice - last.price) * last.size;
   const updated = { ...last, outcome: pnl };
 
-  // rewrite the file with the updated last line
-  const newLines = lines.slice(0, -1).concat(JSON.stringify(updated));
-  await appendFile(JOURNAL, newLines.join("\n") + "\n");
+  // Replace the last line with the updated entry and write the whole file
+  const newLines = [...lines.slice(0, -1), JSON.stringify(updated)];
+  await writeFile(JOURNAL, newLines.join("\n") + "\n");
 }
 
 /*
@@ -58,3 +61,6 @@ export async function recordOutcome(snap: Snapshot): Promise<void> {
  *   const d = await decide(snap);
  *   await recordDecision(snap, d);
  */
+
+// Compatibility entry point used by the existing Agent.
+export const record = recordDecision;
